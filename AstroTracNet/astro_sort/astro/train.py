@@ -11,15 +11,15 @@ import torchvision
 
 from model import PartBasedTransformer  # Import the modified model
 
-parser = argparse.ArgumentParser(description="Train on market1501")
-parser.add_argument("--data-dir", default='/home/liuhaoan/ADTS/AstroTracNet/astro_sort/astro/Market-1501', type=str)
+parser = argparse.ArgumentParser(description="Train Astronaut-Part Transformer ReID encoder on Market-1501")
+parser.add_argument("--data-dir", default='Market-1501', type=str)
 parser.add_argument("--no-cuda", action="store_true")
-parser.add_argument("--gpu-id", default=3, type=int)
-parser.add_argument("--lr", default=0.0002, type=float)  # Smaller learning rate
+parser.add_argument("--gpu-id", default=0, type=int)
+parser.add_argument("--lr", default=0.0002, type=float)  # Table IV: 2e-4 (AdamW)
 parser.add_argument("--interval", '-i', default=20, type=int)
 parser.add_argument('--resume', '-r', action='store_true')
-parser.add_argument('--epochs', default=18, type=int)  # More training epochs
-parser.add_argument('--num-parts', default=3, type=int)  # Parameterize number of parts
+parser.add_argument('--epochs', default=40, type=int)  # Table IV: 40 epochs on Market-1501
+parser.add_argument('--num-parts', default=3, type=int)  # Table IV: K = 3 adaptive parts
 parser.add_argument('--visualize-attention', action='store_true')  # Add visualization switch
 args = parser.parse_args()
 

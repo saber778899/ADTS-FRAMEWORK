@@ -5,55 +5,124 @@ from .astro.feature_extractor import Extractor
 from .sort.nn_matching import NearestNeighborDistanceMetric
 from .sort.detection import Detection
 from .sort.tracker import Tracker
-from .sort.kalman_filter import SimpleStableKalmanFilter
+from .sort.kalman_filter import AdaptiveMemoryKalmanFilter
 
 __all__ = ['AstroSort']
 
 
 class AstroSort(object):
-    def __init__(self, model_path, max_dist=0.2, min_confidence=0.3, nms_max_overlap=1.0, max_iou_distance=0.7, max_age=70, n_init=3, nn_budget=100, use_cuda=True, 
-                 max_history_length=30, velocity_weight=0.6, appearance_weight=0.7, time_since_update_threshold=5):
+    """High-level AstroTracNet wrapper combining Astronaut-Part Transformer ReID,
+    Adaptive Memory Window Kalman Filter, and Stability-Based Hierarchical Matching.
+    Default parameters follow Table IV of the IEEE TAES manuscript.
+    """
+
+    def __init__(
+        self,
+        model_path,
+        max_dist=0.60,
+        min_confidence=0.25,
+        nms_max_overlap=0.45,
+        max_iou_distance=0.70,
+        max_age=30,
+        n_init=3,
+        nn_budget=10,
+        use_cuda=True,
+        # Adaptive Memory Window Kalman Filter (Table IV defaults)
+        alpha=0.7,
+        rho_v=0.5,
+        l_min=3,
+        l_max=10,
+        q_init=0.50,
+        delta_q_pos=0.10,
+        gamma=0.90,
+        eta=0.15,
+        beta_0=0.6,
+        lambda_q=0.3,
+        lambda_tau=0.05,
+        hard_gate_multiplier=2.5,
+        m_max=10,
+        rho_a=0.3,
+        t_base=30,
+        t_q=30.0,
+        t_s=20.0,
+        s_thresh=0.6,
+        # Stability-Based Hierarchical Matching (Table IV defaults)
+        theta_stab=0.70,
+        theta_norm=0.60,
+        theta_unst=0.40,
+        h_stab=5,
+        q_stab=0.7,
+        tau_stab=3,
+        q_norm=0.4,
+        delta_init=0.5,
+        # Legacy keyword aliases
+        max_history_length=60,
+        velocity_weight=None,
+        appearance_weight=None,
+        time_since_update_threshold=None,
+    ):
         self.min_confidence = min_confidence
         self.nms_max_overlap = nms_max_overlap
 
         self.extractor = Extractor(model_path, use_cuda=use_cuda)
 
-        max_cosine_distance = max_dist
-        metric = NearestNeighborDistanceMetric(
-            "cosine", max_cosine_distance, nn_budget)
-        
-        # Use SimpleStableKalmanFilter in the tracker
+        metric = NearestNeighborDistanceMetric("cosine", max_dist, nn_budget)
+
         self.tracker = Tracker(
-            metric, max_iou_distance=max_iou_distance, max_age=max_age, n_init=n_init,
-            use_simple_stable=True, max_history_length=max_history_length, 
+            metric,
+            max_iou_distance=max_iou_distance,
+            max_age=max_age,
+            n_init=n_init,
+            use_simple_stable=True,
+            alpha=alpha,
+            rho_v=rho_v,
+            l_min=l_min,
+            l_max=l_max,
+            q_init=q_init,
+            delta_q_pos=delta_q_pos,
+            gamma=gamma,
+            eta=eta,
+            beta_0=beta_0,
+            lambda_q=lambda_q,
+            lambda_tau=lambda_tau,
+            hard_gate_multiplier=hard_gate_multiplier,
+            m_max=m_max,
+            rho_a=rho_a,
+            t_base=t_base,
+            t_q=t_q,
+            t_s=t_s,
+            s_thresh=s_thresh,
+            theta_stab=theta_stab,
+            theta_norm=theta_norm,
+            theta_unst=theta_unst,
+            h_stab=h_stab,
+            q_stab=q_stab,
+            tau_stab=tau_stab,
+            q_norm=q_norm,
+            delta_init=delta_init,
+            max_history_length=max_history_length,
             velocity_weight=velocity_weight,
-            appearance_weight=appearance_weight, 
-            time_since_update_threshold=time_since_update_threshold)
+            appearance_weight=appearance_weight,
+            time_since_update_threshold=time_since_update_threshold,
+        )
 
     def update(self, bbox_xywh, confidences, ori_img):
         self.height, self.width = ori_img.shape[:2]
-        # generate detections
         features = self._get_features(bbox_xywh, ori_img)
         bbox_tlwh = self._xywh_to_tlwh(bbox_xywh)
-        detections = [Detection(bbox_tlwh[i], conf, features[i]) for i, conf in enumerate(
-            confidences) if conf > self.min_confidence]
+        detections = []
+        for i, conf in enumerate(confidences):
+            conf_val = float(conf.item()) if hasattr(conf, 'item') else float(conf)
+            if conf_val >= self.min_confidence:
+                detections.append(Detection(bbox_tlwh[i], conf_val, features[i]))
 
-        # run on non-maximum supression
-        boxes = np.array([d.tlwh for d in detections])
-        scores = np.array([d.confidence for d in detections])
-
-        # update tracker
+        # Run Algorithm 1 per-frame predict + hierarchical match & update
         self.tracker.predict()
         self.tracker.update(detections)
-        
-        # Increment frame counter if using SimpleStableKalmanFilter
-        if isinstance(self.tracker.kf, SimpleStableKalmanFilter):
-            self.tracker.kf.increment_frame()
-            
-            # Here we could add logic to estimate scene complexity if needed
-            # For now, we'll simply call any track quality updates needed
 
-        # output bbox identities
+        if isinstance(self.tracker.kf, AdaptiveMemoryKalmanFilter):
+            self.tracker.kf.increment_frame()
+
         outputs = []
         for track in self.tracker.tracks:
             if not track.is_confirmed() or track.time_since_update > 1:
@@ -66,19 +135,16 @@ class AstroSort(object):
             outputs = np.stack(outputs, axis=0)
         return outputs
 
-    """
-    TODO:
-        Convert bbox from xc_yc_w_h to xtl_ytl_w_h
-    Thanks JieChen91@github.com for reporting this bug!
-    """
     @staticmethod
     def _xywh_to_tlwh(bbox_xywh):
         if isinstance(bbox_xywh, np.ndarray):
             bbox_tlwh = bbox_xywh.copy()
         elif isinstance(bbox_xywh, torch.Tensor):
-            bbox_tlwh = bbox_xywh.clone()
-        bbox_tlwh[:, 0] = bbox_xywh[:, 0] - bbox_xywh[:, 2] / 2.
-        bbox_tlwh[:, 1] = bbox_xywh[:, 1] - bbox_xywh[:, 3] / 2.
+            bbox_tlwh = bbox_xywh.clone().cpu().numpy()
+        else:
+            bbox_tlwh = np.asarray(bbox_xywh, dtype=np.float64).copy()
+        bbox_tlwh[:, 0] = bbox_tlwh[:, 0] - bbox_tlwh[:, 2] / 2.0
+        bbox_tlwh[:, 1] = bbox_tlwh[:, 1] - bbox_tlwh[:, 3] / 2.0
         return bbox_tlwh
 
     def _xywh_to_xyxy(self, bbox_xywh):
@@ -90,28 +156,20 @@ class AstroSort(object):
         return x1, y1, x2, y2
 
     def _tlwh_to_xyxy(self, bbox_tlwh):
-        """
-        TODO:
-            Convert bbox from xtl_ytl_w_h to xc_yc_w_h
-        Thanks JieChen91@github.com for reporting this bug!
-        """
         x, y, w, h = bbox_tlwh
         x1 = max(int(x), 0)
-        x2 = min(int(x+w), self.width - 1)
+        x2 = min(int(x + w), self.width - 1)
         y1 = max(int(y), 0)
-        y2 = min(int(y+h), self.height - 1)
+        y2 = min(int(y + h), self.height - 1)
         return x1, y1, x2, y2
 
     def increment_ages(self):
         self.tracker.increment_ages()
-        
-        # Also increment frame counter for SimpleStableKalmanFilter
-        if isinstance(self.tracker.kf, SimpleStableKalmanFilter):
+        if isinstance(self.tracker.kf, AdaptiveMemoryKalmanFilter):
             self.tracker.kf.increment_frame()
 
     def _xyxy_to_tlwh(self, bbox_xyxy):
         x1, y1, x2, y2 = bbox_xyxy
-
         t = x1
         l = y1
         w = int(x2 - x1)

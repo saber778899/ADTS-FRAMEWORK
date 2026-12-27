@@ -1,5 +1,6 @@
 # vim: expandtab:ts=4:sw=4
-from typing import Dict, List, Optional, Tuple, Union
+import math
+from typing import Dict, List, Optional, Tuple
 import numpy as np
 import scipy.linalg
 
@@ -18,58 +19,35 @@ chi2inv95 = {
     6: 12.592,
     7: 14.067,
     8: 15.507,
-    9: 16.919}
+    9: 16.919,
+}
 
 
 class KalmanFilter(object):
-    """
-    A simple Kalman filter for tracking bounding boxes in image space.
+    """Standard linear-Gaussian constant-velocity Kalman filter (Eqs. (15)-(20)).
 
-    The 8-dimensional state space
+    The 8-dimensional kinematic state space
 
-        x, y, a, h, vx, vy, va, vh
+        x_t = [x, y, a, h, vx, vy, va, vh]^T
 
-    contains the bounding box center position (x, y), aspect ratio a, height h,
-    and their respective velocities.
-
-    Object motion follows a constant velocity model. The bounding box location
-    (x, y, a, h) is taken as direct observation of the state space (linear
-    observation model).
-
+    contains bounding-box center (x, y), aspect ratio a, height h, and their
+    frame-to-frame rates of change.
     """
 
     def __init__(self):
-        ndim, dt = 4, 1.
+        ndim, dt = 4, 1.0
 
-        # Create Kalman filter model matrices.
+        # Constant-velocity state transition matrix F_t (8x8) and observation matrix H_t (4x8)
         self._motion_mat = np.eye(2 * ndim, 2 * ndim)
         for i in range(ndim):
             self._motion_mat[i, ndim + i] = dt
         self._update_mat = np.eye(ndim, 2 * ndim)
 
-        # Motion and observation uncertainty are chosen relative to the current
-        # state estimate. These weights control the amount of uncertainty in
-        # the model. This is a bit hacky.
-        self._std_weight_position = 1. / 20
-        self._std_weight_velocity = 1. / 160
+        self._std_weight_position = 1.0 / 20
+        self._std_weight_velocity = 1.0 / 160
 
     def initiate(self, measurement):
-        """Create track from unassociated measurement.
-
-        Parameters
-        ----------
-        measurement : ndarray
-            Bounding box coordinates (x, y, a, h) with center position (x, y),
-            aspect ratio a, and height h.
-
-        Returns
-        -------
-        (ndarray, ndarray)
-            Returns the mean vector (8 dimensional) and covariance matrix (8x8
-            dimensional) of the new track. Unobserved velocities are initialized
-            to 0 mean.
-
-        """
+        """Create track from unassociated measurement z = [x, y, a, h]."""
         mean_pos = measurement
         mean_vel = np.zeros_like(mean_pos)
         mean = np.r_[mean_pos, mean_vel]
@@ -82,140 +60,71 @@ class KalmanFilter(object):
             10 * self._std_weight_velocity * measurement[3],
             10 * self._std_weight_velocity * measurement[3],
             1e-5,
-            10 * self._std_weight_velocity * measurement[3]]
+            10 * self._std_weight_velocity * measurement[3],
+        ]
         covariance = np.diag(np.square(std))
         return mean, covariance
 
     def predict(self, mean, covariance):
-        """Run Kalman filter prediction step.
-
-        Parameters
-        ----------
-        mean : ndarray
-            The 8 dimensional mean vector of the object state at the previous
-            time step.
-        covariance : ndarray
-            The 8x8 dimensional covariance matrix of the object state at the
-            previous time step.
-
-        Returns
-        -------
-        (ndarray, ndarray)
-            Returns the mean vector and covariance matrix of the predicted
-            state. Unobserved velocities are initialized to 0 mean.
-
-        """
+        """Run standard Kalman filter prediction step (Eqs. (16)-(17))."""
         std_pos = [
             self._std_weight_position * mean[3],
             self._std_weight_position * mean[3],
             1e-2,
-            self._std_weight_position * mean[3]]
+            self._std_weight_position * mean[3],
+        ]
         std_vel = [
             self._std_weight_velocity * mean[3],
             self._std_weight_velocity * mean[3],
             1e-5,
-            self._std_weight_velocity * mean[3]]
+            self._std_weight_velocity * mean[3],
+        ]
         motion_cov = np.diag(np.square(np.r_[std_pos, std_vel]))
 
         mean = np.dot(self._motion_mat, mean)
         covariance = np.linalg.multi_dot((
-            self._motion_mat, covariance, self._motion_mat.T)) + motion_cov
-
+            self._motion_mat, covariance, self._motion_mat.T
+        )) + motion_cov
         return mean, covariance
 
     def project(self, mean, covariance):
-        """Project state distribution to measurement space.
-
-        Parameters
-        ----------
-        mean : ndarray
-            The state's mean vector (8 dimensional array).
-        covariance : ndarray
-            The state's covariance matrix (8x8 dimensional).
-
-        Returns
-        -------
-        (ndarray, ndarray)
-            Returns the projected mean and covariance matrix of the given state
-            estimate.
-
-        """
+        """Project state distribution to measurement space: H_t x, H_t P H_t^T + R_t."""
         std = [
             self._std_weight_position * mean[3],
             self._std_weight_position * mean[3],
             1e-1,
-            self._std_weight_position * mean[3]]
+            self._std_weight_position * mean[3],
+        ]
         innovation_cov = np.diag(np.square(std))
 
         mean = np.dot(self._update_mat, mean)
         covariance = np.linalg.multi_dot((
-            self._update_mat, covariance, self._update_mat.T))
+            self._update_mat, covariance, self._update_mat.T
+        ))
         return mean, covariance + innovation_cov
 
     def update(self, mean, covariance, measurement):
-        """Run Kalman filter correction step.
-
-        Parameters
-        ----------
-        mean : ndarray
-            The predicted state's mean vector (8 dimensional).
-        covariance : ndarray
-            The state's covariance matrix (8x8 dimensional).
-        measurement : ndarray
-            The 4 dimensional measurement vector (x, y, a, h), where (x, y)
-            is the center position, a the aspect ratio, and h the height of the
-            bounding box.
-
-        Returns
-        -------
-        (ndarray, ndarray)
-            Returns the measurement-corrected state distribution.
-
-        """
+        """Run standard Kalman filter measurement update step (Eqs. (18)-(20))."""
         projected_mean, projected_cov = self.project(mean, covariance)
 
         chol_factor, lower = scipy.linalg.cho_factor(
-            projected_cov, lower=True, check_finite=False)
+            projected_cov, lower=True, check_finite=False
+        )
         kalman_gain = scipy.linalg.cho_solve(
-            (chol_factor, lower), np.dot(covariance, self._update_mat.T).T,
-            check_finite=False).T
+            (chol_factor, lower),
+            np.dot(covariance, self._update_mat.T).T,
+            check_finite=False,
+        ).T
         innovation = measurement - projected_mean
 
         new_mean = mean + np.dot(innovation, kalman_gain.T)
         new_covariance = covariance - np.linalg.multi_dot((
-            kalman_gain, projected_cov, kalman_gain.T))
+            kalman_gain, projected_cov, kalman_gain.T
+        ))
         return new_mean, new_covariance
 
-    def gating_distance(self, mean, covariance, measurements,
-                        only_position=False):
-        """Compute gating distance between state distribution and measurements.
-
-        A suitable distance threshold can be obtained from `chi2inv95`. If
-        `only_position` is False, the chi-square distribution has 4 degrees of
-        freedom, otherwise 2.
-
-        Parameters
-        ----------
-        mean : ndarray
-            Mean vector over the state distribution (8 dimensional).
-        covariance : ndarray
-            Covariance of the state distribution (8x8 dimensional).
-        measurements : ndarray
-            An Nx4 dimensional matrix of N measurements, each in
-            format (x, y, a, h) where (x, y) is the bounding box center
-            position, a the aspect ratio, and h the height.
-        only_position : Optional[bool]
-            If True, distance computation is done with respect to the bounding
-            box center position only.
-
-        Returns
-        -------
-        ndarray
-            Returns an array of length N, where the i-th element contains the
-            squared Mahalanobis distance between (mean, covariance) and
-            `measurements[i]`.
-
-        """
+    def gating_distance(self, mean, covariance, measurements, only_position=False):
+        """Compute squared Mahalanobis distance d_M^2 between predicted state and measurements."""
         mean, covariance = self.project(mean, covariance)
         if only_position:
             mean, covariance = mean[:2], covariance[:2, :2]
@@ -224,418 +133,359 @@ class KalmanFilter(object):
         cholesky_factor = np.linalg.cholesky(covariance)
         d = measurements - mean
         z = scipy.linalg.solve_triangular(
-            cholesky_factor, d.T, lower=True, check_finite=False,
-            overwrite_b=True)
+            cholesky_factor, d.T, lower=True, check_finite=False, overwrite_b=True
+        )
         squared_maha = np.sum(z * z, axis=0)
         return squared_maha
 
 
-class SimpleStableKalmanFilter(KalmanFilter):
+class AdaptiveMemoryKalmanFilter(KalmanFilter):
+    """Adaptive Memory Window Kalman Filter (Section V-B, Eqs. (21)-(28), Table IV).
+
+    Extends the standard linear-Gaussian Kalman recursion with bounded-memory
+    engineering mechanisms tailored to microgravity cabin tracking:
+      - Dynamic trajectory quality Q_i^t (Eq. (21))
+      - Adaptive historical memory window L_i^t in [L_min, L_max] (Eq. (22))
+      - Exponentially weighted velocity smoothing over L_i^t (Eq. (23))
+      - Temporally decayed cosine appearance similarity over circular gallery (Eqs. (24)-(25))
+      - Quality- and time-adaptive distance fusion with chi-square normalization (Eqs. (26)-(27))
+      - Adaptive track lifetime threshold T_i (Eq. (28))
     """
-    Enhanced Kalman filter that improves stability and reduces ID switches
-    through velocity consistency and appearance feature matching.
-    """
-    
-    def __init__(self, max_history_length: int = 60, velocity_weight: float = 0.5, 
-                appearance_weight: float = 0.7, time_since_update_threshold: int = 15):
-        """
-        Initialize the enhanced Kalman filter with stability parameters.
-        
-        Parameters
-        ----------
-        max_history_length : int
-            Maximum length of track history to maintain
-        velocity_weight : float
-            Weight for velocity consistency (0-1)
-        appearance_weight : float
-            Weight for appearance features in matching (0-1)
-        time_since_update_threshold : int
-            Base threshold for how many frames a track can survive without updates
-        """
-        super(SimpleStableKalmanFilter, self).__init__()
-        
-        # Core parameters
-        self.max_history_length = max_history_length
-        self.velocity_weight = velocity_weight
-        self.appearance_weight = appearance_weight
-        self.time_since_update_threshold = time_since_update_threshold
-        
-        # State records
-        self.history: Dict[int, List[np.ndarray]] = {}  # Track history
-        self.velocities: Dict[int, List[np.ndarray]] = {}  # Velocity history
-        self.appearances: Dict[int, List[np.ndarray]] = {}  # Appearance features
-        self.last_update_time: Dict[int, int] = {}  # Last update frame
-        self.current_frame = 0  # Current frame counter
-        
-        # Track parameters
-        self.track_quality: Dict[int, float] = {}  # Track quality score (0-1)
-        self.occlusion_counts: Dict[int, int] = {}  # Occlusion counter
-        self.inactive_counts: Dict[int, int] = {}  # Inactivity counter
-        
-        # Improved process noise parameters - reduced randomness
-        self._std_weight_position = 1. / 25
-        self._std_weight_velocity = 1. / 180
-        
-        # Thresholds
-        self.SIMILARITY_THRESHOLD = 0.7
-        self.APPEARANCE_UPDATE_THRESHOLD = 0.7
-        self.OCCLUSION_FRAME_GAP = 1
-        self.QUALITY_BONUS_FACTOR = 10
-        self.HIGH_QUALITY_THRESHOLD = 0.7
-        self.LONG_TRACK_THRESHOLD = 30
-        self.INACTIVE_QUALITY_DECAY = 0.95
-        self.QUALITY_INCREASE_STEP = 0.05
-        self.QUALITY_DECREASE_STEP = 0.9
-        self.SIMILARITY_BONUS_FACTOR = 10
-    
-    def predict(self, mean: np.ndarray, covariance: np.ndarray, 
-                track_id: Optional[int] = None) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Enhanced prediction step with velocity smoothing.
-        
-        Parameters
-        ----------
-        mean : ndarray
-            The 8 dimensional mean vector of the object state
-        covariance : ndarray
-            The 8x8 dimensional covariance matrix of the object state
-        track_id : Optional[int]
-            ID of the track for accessing historical data
-            
-        Returns
-        -------
-        (ndarray, ndarray)
-            Returns the predicted state's mean vector and covariance matrix
-        """
-        # Standard Kalman prediction
+
+    def __init__(
+        self,
+        alpha: float = 0.7,
+        rho_v: float = 0.5,
+        l_min: int = 3,
+        l_max: int = 10,
+        q_init: float = 0.50,
+        delta_q_pos: float = 0.10,
+        gamma: float = 0.90,
+        eta: float = 0.15,
+        beta_0: float = 0.6,
+        lambda_q: float = 0.3,
+        lambda_tau: float = 0.05,
+        tau_chi2: float = chi2inv95[4],
+        hard_gate_multiplier: float = 2.5,
+        m_max: int = 10,
+        rho_a: float = 0.3,
+        t_base: int = 30,
+        t_q: float = 30.0,
+        t_s: float = 20.0,
+        s_thresh: float = 0.6,
+        eps: float = 1e-8,
+        max_history_length: int = 60,
+        # Legacy keyword aliases kept for backward compatibility
+        velocity_weight: Optional[float] = None,
+        appearance_weight: Optional[float] = None,
+        time_since_update_threshold: Optional[int] = None,
+    ):
+        super().__init__()
+
+        # Core Table IV hyperparameters
+        self.alpha = float(velocity_weight) if velocity_weight is not None else float(alpha)
+        self.rho_v = float(rho_v)
+        self.l_min = int(l_min)
+        self.l_max = int(l_max)
+
+        self.q_init = float(q_init)
+        self.delta_q_pos = float(delta_q_pos)
+        self.gamma = float(gamma)
+        self.eta = float(eta)
+
+        self.beta_0 = float(appearance_weight) if appearance_weight is not None else float(beta_0)
+        self.lambda_q = float(lambda_q)
+        self.lambda_tau = float(lambda_tau)
+        self.tau_chi2 = float(tau_chi2)
+        self.hard_gate_multiplier = float(hard_gate_multiplier)
+
+        self.m_max = int(m_max)
+        self.rho_a = float(rho_a)
+        self.eps = float(eps)
+
+        self.t_base = int(time_since_update_threshold) if time_since_update_threshold is not None else int(t_base)
+        self.t_q = float(t_q)
+        self.t_s = float(t_s)
+        self.s_thresh = float(s_thresh)
+
+        self.max_history_length = int(max(max_history_length, self.l_max))
+
+        # Per-track bounded-memory state stores
+        self.history: Dict[int, List[np.ndarray]] = {}
+        self.velocities: Dict[int, List[np.ndarray]] = {}
+        self.appearances: Dict[int, List[np.ndarray]] = {}
+        self.track_quality: Dict[int, float] = {}
+        self.best_similarity: Dict[int, float] = {}
+        self.memory_windows: Dict[int, int] = {}
+        self.current_frame = 0
+
+    @staticmethod
+    def _l2_normalize(vec: np.ndarray, eps: float = 1e-8) -> np.ndarray:
+        vec = np.asarray(vec, dtype=np.float64).reshape(-1)
+        return vec / (np.linalg.norm(vec) + eps)
+
+    def initiate_track_state(
+        self,
+        track_id: int,
+        mean: np.ndarray,
+        appearance_feature: Optional[np.ndarray] = None,
+    ) -> None:
+        """Initialize bounded-memory quality, velocity, and gallery buffers for a new track."""
+        self.history[track_id] = [np.asarray(mean, dtype=np.float64).copy()]
+        self.velocities[track_id] = []
+        self.appearances[track_id] = []
+        if appearance_feature is not None:
+            self.appearances[track_id].append(self._l2_normalize(appearance_feature, self.eps))
+        self.track_quality[track_id] = self.q_init
+        self.best_similarity[track_id] = 0.0
+        self.memory_windows[track_id] = self.compute_memory_window(track_id, time_since_update=0)
+
+    def get_track_quality(self, track_id: int) -> float:
+        """Return bounded trajectory quality score Q_i^t in [0, 1]."""
+        return float(self.track_quality.get(track_id, self.q_init))
+
+    def update_quality_matched(self, track_id: int) -> float:
+        """Eq. (21) matched branch: Q_i^t = min(1, Q_i^{t-1} + Delta Q^+)."""
+        q_prev = self.get_track_quality(track_id)
+        q_new = min(1.0, q_prev + self.delta_q_pos)
+        self.track_quality[track_id] = q_new
+        return q_new
+
+    def decay_quality_unmatched(self, track_id: int) -> float:
+        """Eq. (21) unmatched branch: Q_i^t = Q_i^{t-1} * gamma."""
+        q_prev = self.get_track_quality(track_id)
+        q_new = q_prev * self.gamma
+        self.track_quality[track_id] = q_new
+        return q_new
+
+    def compute_memory_window(self, track_id: int, time_since_update: int = 0) -> int:
+        """Eq. (22): L_i^t = round(L_min + (L_max - L_min) * Q_i^t * exp(-eta * tau_i))."""
+        q = self.get_track_quality(track_id)
+        tau = max(0, int(time_since_update))
+        raw_len = self.l_min + (self.l_max - self.l_min) * q * math.exp(-self.eta * tau)
+        win_len = int(np.clip(round(raw_len), self.l_min, self.l_max))
+        self.memory_windows[track_id] = win_len
+        return win_len
+
+    def smooth_velocity(
+        self,
+        track_id: int,
+        instantaneous_velocity: np.ndarray,
+        time_since_update: int = 0,
+    ) -> np.ndarray:
+        """Eq. (23): v_i^t = alpha * v_hat_i^t + (1 - alpha) * sum_{j=1}^{L_i^t} w_j^{(v)} v_i^{t-j}."""
+        inst_vel = np.asarray(instantaneous_velocity, dtype=np.float64)
+        hist = self.velocities.get(track_id, [])
+        if not hist:
+            return inst_vel
+
+        win_len = self.memory_windows.get(
+            track_id, self.compute_memory_window(track_id, time_since_update)
+        )
+        l_eff = min(win_len, len(hist))
+        if l_eff <= 0:
+            return inst_vel
+
+        # j = 1 corresponds to the most recent prior velocity v_i^{t-1} (hist[-1])
+        j_idx = np.arange(1, l_eff + 1, dtype=np.float64)
+        weights = np.exp(-self.rho_v * j_idx)
+        weights /= weights.sum()
+
+        recent_vels = np.asarray(hist[-l_eff:][::-1], dtype=np.float64)  # shape (l_eff, 4)
+        historical_avg = np.dot(weights, recent_vels)
+        return self.alpha * inst_vel + (1.0 - self.alpha) * historical_avg
+
+    def predict(
+        self,
+        mean: np.ndarray,
+        covariance: np.ndarray,
+        track_id: Optional[int] = None,
+        time_since_update: Optional[int] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Algorithm 1 lines 2-3: standard Kalman prediction (Eqs. (16)-(17)) and window update."""
         mean_pred, covariance_pred = super().predict(mean, covariance)
-        
-        # Apply velocity smoothing from history if available
-        if track_id is not None and track_id in self.velocities and len(self.velocities[track_id]) > 2:
-            # Calculate weighted average velocity, favoring recent velocities
-            weights = np.linspace(0.5, 1.0, min(5, len(self.velocities[track_id])))
-            weights /= weights.sum()
-            recent_velocities = self.velocities[track_id][-min(5, len(self.velocities[track_id])):]
-            
-            # Calculate weighted average velocity
-            avg_velocity = np.zeros(4)
-            for i, v in enumerate(recent_velocities[-len(weights):]):
-                avg_velocity += weights[i] * v
-            
-            # Smooth fusion of current prediction and historical velocity
-            current_velocity = mean_pred[4:8]
-            smoothed_velocity = self.velocity_weight * current_velocity + (1 - self.velocity_weight) * avg_velocity
-            
-            # Apply smoothed velocity
-            mean_pred[4:8] = smoothed_velocity
-        
+        if track_id is not None and time_since_update is not None:
+            self.compute_memory_window(track_id, time_since_update)
         return mean_pred, covariance_pred
-    
-    def update(self, mean: np.ndarray, covariance: np.ndarray, measurement: np.ndarray, 
-              track_id: Optional[int] = None, appearance_feature: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Update step with track history and appearance feature management.
-        
-        Parameters
-        ----------
-        mean : ndarray
-            The predicted state's mean vector (8 dimensional)
-        covariance : ndarray
-            The state's covariance matrix (8x8 dimensional)
-        measurement : ndarray
-            The 4 dimensional measurement vector (x, y, a, h)
-        track_id : Optional[int]
-            ID of the track for updating history
-        appearance_feature : Optional[ndarray]
-            Feature vector representing the object's appearance
-            
-        Returns
-        -------
-        (ndarray, ndarray)
-            Returns the measurement-corrected state distribution
-        """
-        # Execute standard Kalman update
+
+    def update(
+        self,
+        mean: np.ndarray,
+        covariance: np.ndarray,
+        measurement: np.ndarray,
+        track_id: Optional[int] = None,
+        appearance_feature: Optional[np.ndarray] = None,
+        time_since_update: int = 0,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Algorithm 1 lines 14-15: Kalman update (Eqs. (18)-(20)), velocity smoothing (Eq. (23)),
+        appearance gallery update, and quality update (Eq. (21))."""
         new_mean, new_covariance = super().update(mean, covariance, measurement)
-        
-        # Update track history
+
         if track_id is not None:
-            # First appearance
             if track_id not in self.history:
-                self.history[track_id] = []
-                self.velocities[track_id] = []
-                self.appearances[track_id] = []
-                self.track_quality[track_id] = 0.5  # Initial quality is medium
-                self.occlusion_counts[track_id] = 0
-                self.inactive_counts[track_id] = 0
-            
-            # Detect potential occlusions
-            if track_id in self.last_update_time:
-                gap = self.current_frame - self.last_update_time[track_id]
-                if gap > self.OCCLUSION_FRAME_GAP:  # Frame gap detected, potential occlusion
-                    self.occlusion_counts[track_id] += 1
-                    # Reduce track quality
-                    self.track_quality[track_id] *= self.QUALITY_DECREASE_STEP
-                else:
-                    # Increase quality with continuous tracking
-                    self.track_quality[track_id] = min(1.0, self.track_quality[track_id] + self.QUALITY_INCREASE_STEP)
-                
-                # Reset inactivity counter
-                self.inactive_counts[track_id] = 0
-            
-            # Update history state and velocity
-            self.history[track_id].append(new_mean)
-            
-            # Limit history length to prevent memory leaks
+                self.initiate_track_state(track_id, new_mean, appearance_feature=None)
+
+            # Eq. (23): low-pass velocity smoothing over adaptive window L_i^t
+            smoothed_vel = self.smooth_velocity(track_id, new_mean[4:8], time_since_update)
+            new_mean[4:8] = smoothed_vel
+
+            self.velocities[track_id].append(smoothed_vel.copy())
+            if len(self.velocities[track_id]) > self.max_history_length:
+                self.velocities[track_id].pop(0)
+
+            self.history[track_id].append(new_mean.copy())
             if len(self.history[track_id]) > self.max_history_length:
                 self.history[track_id].pop(0)
-            
-            # Update velocity history
-            if len(self.history[track_id]) >= 2:
-                new_velocity = new_mean[4:8]
-                self.velocities[track_id].append(new_velocity)
-                if len(self.velocities[track_id]) > self.max_history_length:
-                    self.velocities[track_id].pop(0)
-            
-            # Update appearance features
+
+            # Circular appearance gallery update (capacity M_max = 10) and best-similarity tracking
             if appearance_feature is not None:
-                # Directly add if not enough appearance history
-                if len(self.appearances[track_id]) < 5:
-                    self.appearances[track_id].append(appearance_feature)
-                else:
-                    # Calculate similarity with existing features
-                    similarities = []
-                    for feat in self.appearances[track_id]:
-                        norm_product = np.linalg.norm(feat) * np.linalg.norm(appearance_feature) + 1e-6
-                        sim = np.dot(feat, appearance_feature) / norm_product
-                        similarities.append(sim)
-                    
-                    avg_sim = np.mean(similarities)
-                    
-                    # Only update history when new feature is sufficiently similar
-                    if avg_sim > self.APPEARANCE_UPDATE_THRESHOLD:
-                        # Update appearance features using sliding average
-                        self.appearances[track_id].append(appearance_feature)
-                        if len(self.appearances[track_id]) > 10:  # Limit appearance history
-                            self.appearances[track_id].pop(0)
-            
-            # Update last update time
-            self.last_update_time[track_id] = self.current_frame
-        
+                norm_feat = self._l2_normalize(appearance_feature, self.eps)
+                if self.appearances[track_id]:
+                    sim = self.compute_similarity_score(track_id, norm_feat, time_since_update)
+                    self.best_similarity[track_id] = max(
+                        self.best_similarity.get(track_id, 0.0), sim
+                    )
+                self.appearances[track_id].append(norm_feat)
+                if len(self.appearances[track_id]) > self.m_max:
+                    self.appearances[track_id].pop(0)
+
+            # Eq. (21): matched trajectory quality increment
+            self.update_quality_matched(track_id)
+
         return new_mean, new_covariance
-    
-    def compute_similarity_score(self, track_id: int, appearance_feature: np.ndarray) -> float:
-        """
-        Compute similarity score with track's historical appearances.
-        
-        Parameters
-        ----------
-        track_id : int
-            ID of the track
-        appearance_feature : ndarray
-            Feature vector to compare against track history
-            
-        Returns
-        -------
-        float
-            Similarity score (0-1) with higher values meaning more similar
-        """
-        if track_id not in self.appearances or not self.appearances[track_id] or appearance_feature is None:
-            return 0.5  # Default medium similarity
-        
-        # Calculate cosine similarity with all historical features
-        similarities = []
-        for feat in self.appearances[track_id]:
-            norm_product = np.linalg.norm(feat) * np.linalg.norm(appearance_feature) + 1e-6
-            sim = np.dot(feat, appearance_feature) / norm_product
-            similarities.append(sim)
-        
-        # Return weighted average similarity, giving higher weight to recent features
-        weights = np.linspace(0.5, 1.0, len(similarities))
+
+    def compute_similarity_score(
+        self,
+        track_id: int,
+        appearance_feature: Optional[np.ndarray],
+        time_since_update: int = 0,
+    ) -> float:
+        """Eqs. (24)-(25): temporally weighted cosine similarity over effective gallery M_i^t."""
+        gallery = self.appearances.get(track_id)
+        if not gallery or appearance_feature is None:
+            return 0.5
+
+        a_new = np.asarray(appearance_feature, dtype=np.float64).reshape(-1)
+        a_new_norm = np.linalg.norm(a_new)
+
+        win_len = self.memory_windows.get(
+            track_id, self.compute_memory_window(track_id, time_since_update)
+        )
+        m_eff = min(win_len, len(gallery), self.m_max)
+        if m_eff <= 0:
+            return 0.5
+
+        # j = 1 is the most recent stored appearance vector gallery[-1]
+        recent_gallery = gallery[-m_eff:][::-1]
+        sims = np.empty(m_eff, dtype=np.float64)
+        for idx, a_j in enumerate(recent_gallery):
+            denom = np.linalg.norm(a_j) * a_new_norm + self.eps
+            sims[idx] = float(np.dot(a_j, a_new) / denom)
+
+        j_idx = np.arange(1, m_eff + 1, dtype=np.float64)
+        weights = np.exp(-self.rho_a * j_idx)
         weights /= weights.sum()
-        weighted_sim = np.sum(weights * np.array(similarities))
-        
-        return weighted_sim
-    
-    def get_combined_distance(self, mahalanobis_distance: float, appearance_distance: float, 
-                              track_id: int) -> float:
-        """
-        Weighted fusion of Mahalanobis distance and appearance distance.
-        
-        Parameters
-        ----------
-        mahalanobis_distance : float
-            Mahalanobis distance from Kalman filter
-        appearance_distance : float
-            Appearance distance (1-similarity)
-        track_id : int
-            ID of the track for quality and history factors
-            
-        Returns
-        -------
-        float
-            Combined distance metric for assignment
-        """
-        # Adjust weights based on track quality and history
-        quality_factor = self.track_quality.get(track_id, 0.5)
-        time_since_update = self.current_frame - self.last_update_time.get(track_id, 0)
-        
-        # Tracks with long disappearance should rely more on appearance
-        if time_since_update > 5:
-            appearance_factor = min(0.9, self.appearance_weight + 0.1 * time_since_update / 10.0)
-        else:
-            appearance_factor = self.appearance_weight
-        
-        # High quality tracks rely more on Mahalanobis distance
-        appearance_factor = appearance_factor * quality_factor
-        mahalanobis_factor = 1.0 - appearance_factor
-        
-        # Weighted fusion
-        combined_distance = mahalanobis_factor * mahalanobis_distance + appearance_factor * appearance_distance
-        return combined_distance
-    
-    def gating_distance(self, mean: np.ndarray, covariance: np.ndarray, 
-                        measurements: np.ndarray, only_position: bool = False, 
-                        track_id: Optional[int] = None, 
-                        appearance_features: Optional[List[np.ndarray]] = None) -> np.ndarray:
-        """
-        Enhanced gating distance calculation, fusing Mahalanobis distance and appearance distance.
-        
-        Parameters
-        ----------
-        mean : ndarray
-            Mean vector over the state distribution (8 dimensional)
-        covariance : ndarray
-            Covariance of the state distribution (8x8 dimensional)
-        measurements : ndarray
-            An Nx4 dimensional matrix of N measurements
-        only_position : bool
-            If True, use only position for distance computation
-        track_id : Optional[int]
-            ID of the track for accessing historical data
-        appearance_features : Optional[List[ndarray]]
-            List of appearance features for each measurement
-            
-        Returns
-        -------
-        ndarray
-            Array of distances for each measurement
-        """
-        # Standard Mahalanobis distance
-        maha_distances = super().gating_distance(mean, covariance, measurements, only_position)
-        
-        # Return only Mahalanobis distance if no appearance data
-        if appearance_features is None or track_id is None or track_id not in self.appearances:
-            return maha_distances
-        
-        # Create appearance distance matrix
-        appearance_distances = np.zeros_like(maha_distances)
-        
-        # Calculate appearance distance (1-similarity)
-        for i, feature in enumerate(appearance_features):
-            similarity = self.compute_similarity_score(track_id, feature)
-            appearance_distances[i] = 1.0 - similarity
-        
-        # Combine Mahalanobis distance and appearance distance
-        combined_distances = np.zeros_like(maha_distances)
-        for i in range(len(measurements)):
-            combined_distances[i] = self.get_combined_distance(
-                maha_distances[i], appearance_distances[i], track_id)
-        
-        return combined_distances
-    
+        return float(np.dot(weights, sims))
+
+    def compute_adaptive_motion_weight(
+        self, track_id: int, time_since_update: int = 0
+    ) -> float:
+        """Eq. (27): beta(Q_i^t, tau_i) = clip_{[0.1, 0.9]}((1 - beta_0) + lambda_Q*(Q_i^t - 0.5) - lambda_tau*tau_i)."""
+        q = self.get_track_quality(track_id)
+        tau = max(0, int(time_since_update))
+        raw_beta = (1.0 - self.beta_0) + self.lambda_q * (q - 0.5) - self.lambda_tau * tau
+        return float(np.clip(raw_beta, 0.1, 0.9))
+
+    def get_combined_distance(
+        self,
+        mahalanobis_distance: float,
+        appearance_distance: float,
+        track_id: int,
+        time_since_update: int = 0,
+        gated_cost: float = 1e5,
+    ) -> float:
+        """Eqs. (26)-(27): fuse chi-square-normalized Mahalanobis distance and appearance distance."""
+        if mahalanobis_distance > self.hard_gate_multiplier * self.tau_chi2:
+            return gated_cost
+        d_m2_tilde = mahalanobis_distance / self.tau_chi2
+        beta = self.compute_adaptive_motion_weight(track_id, time_since_update)
+        return float(beta * d_m2_tilde + (1.0 - beta) * appearance_distance)
+
+    def compute_fused_cost(
+        self,
+        mean: np.ndarray,
+        covariance: np.ndarray,
+        measurements: np.ndarray,
+        appearance_features: Optional[List[np.ndarray]],
+        track_id: int,
+        time_since_update: int = 0,
+        gated_cost: float = 1e5,
+    ) -> np.ndarray:
+        """Compute fused association cost vector d_C(i, z) (Eqs. (24)-(27)) for one track vs. N detections."""
+        maha_distances = super().gating_distance(mean, covariance, measurements, only_position=False)
+        if appearance_features is None or track_id not in self.appearances:
+            costs = maha_distances / self.tau_chi2
+            costs[maha_distances > self.hard_gate_multiplier * self.tau_chi2] = gated_cost
+            return costs
+
+        beta = self.compute_adaptive_motion_weight(track_id, time_since_update)
+        hard_limit = self.hard_gate_multiplier * self.tau_chi2
+        fused_costs = np.empty(len(measurements), dtype=np.float64)
+        for j, feat in enumerate(appearance_features):
+            d_m2 = float(maha_distances[j])
+            if d_m2 > hard_limit:
+                fused_costs[j] = gated_cost
+            else:
+                s_bar = self.compute_similarity_score(track_id, feat, time_since_update)
+                d_a = 1.0 - s_bar
+                d_m2_tilde = d_m2 / self.tau_chi2
+                fused_costs[j] = beta * d_m2_tilde + (1.0 - beta) * d_a
+        return fused_costs
+
+    def gating_distance(
+        self,
+        mean: np.ndarray,
+        covariance: np.ndarray,
+        measurements: np.ndarray,
+        only_position: bool = False,
+        track_id: Optional[int] = None,
+        appearance_features: Optional[List[np.ndarray]] = None,
+        time_since_update: int = 0,
+    ) -> np.ndarray:
+        """Return fused cost d_C(i, z) when track_id and appearance_features are given, else d_M^2."""
+        if track_id is not None and appearance_features is not None and not only_position:
+            return self.compute_fused_cost(
+                mean, covariance, measurements, appearance_features, track_id, time_since_update
+            )
+        return super().gating_distance(mean, covariance, measurements, only_position)
+
+    def compute_track_lifetime(self, track_id: int) -> float:
+        """Eq. (28): T_i = T_base + T_Q * Q_i^t + T_S * max(0, (S_bar_i^max - S_thresh) / (1 - S_thresh))."""
+        q = self.get_track_quality(track_id)
+        s_max = self.best_similarity.get(track_id, 0.0)
+        sim_term = max(0.0, (s_max - self.s_thresh) / max(1.0 - self.s_thresh, 1e-8))
+        return float(self.t_base + self.t_q * q + self.t_s * sim_term)
+
+    def should_keep_track(self, track_id: int, time_since_update: int = 0) -> bool:
+        """Return True iff miss count tau_i <= adaptive lifetime threshold T_i (Eq. (28))."""
+        return float(time_since_update) <= self.compute_track_lifetime(track_id)
+
     def increment_frame(self) -> None:
-        """
-        Increment frame counter and update all track states.
-        Updates track quality scores and marks inactive tracks for cleanup.
-        """
+        """Increment internal frame counter."""
         self.current_frame += 1
-        
-        # Update all inactive tracks
-        inactive_tracks = []
-        for track_id in self.history:
-            if track_id not in self.last_update_time or self.current_frame - self.last_update_time[track_id] > 0:
-                if track_id not in self.inactive_counts:
-                    self.inactive_counts[track_id] = 0
-                self.inactive_counts[track_id] += 1
-                
-                # Decrease quality for long inactive tracks
-                if self.inactive_counts[track_id] > 5:
-                    self.track_quality[track_id] *= self.INACTIVE_QUALITY_DECAY
-                
-                # Mark for cleanup tracks inactive for too long
-                if self.inactive_counts[track_id] > self.max_history_length:
-                    inactive_tracks.append(track_id)
-        
-        # Clean up old track data
-        for track_id in inactive_tracks:
-            self._clean_track_data(track_id)
-    
-    def _clean_track_data(self, track_id: int) -> None:
-        """
-        Clean up track data to prevent memory leaks.
-        
-        Parameters
-        ----------
-        track_id : int
-            ID of the track to clean up
-        """
-        for storage in [self.history, self.velocities, self.appearances, 
-                        self.track_quality, self.occlusion_counts, 
-                        self.inactive_counts, self.last_update_time]:
-            if track_id in storage:
-                del storage[track_id]
-    
-    def should_keep_track(self, track_id: int, 
-                          new_detection_features: Optional[np.ndarray] = None) -> bool:
-        """
-        Determine if a track should be kept (handling short occlusions).
-        
-        Parameters
-        ----------
-        track_id : int
-            ID of the track
-        new_detection_features : Optional[ndarray]
-            Features from new detections to compare with track history
-            
-        Returns
-        -------
-        bool
-            True if the track should be maintained, False if it should be deleted
-        """
-        if track_id not in self.last_update_time:
-            return False
-        
-        time_since_update = self.current_frame - self.last_update_time[track_id]
-        
-        # Basic condition: keep tracks within time threshold
-        keep_based_on_time = time_since_update <= self.time_since_update_threshold
-        
-        # Additional condition: high quality tracks get longer retention
-        quality_bonus = int(self.QUALITY_BONUS_FACTOR * self.track_quality.get(track_id, 0))
-        extended_threshold = self.time_since_update_threshold + quality_bonus
-        
-        # Use extended threshold for long-lived high-quality tracks
-        track_age = len(self.history.get(track_id, []))
-        if track_age > self.LONG_TRACK_THRESHOLD and self.track_quality.get(track_id, 0) > self.HIGH_QUALITY_THRESHOLD:
-            keep_based_on_extended_time = time_since_update <= extended_threshold
-        else:
-            keep_based_on_extended_time = False
-        
-        # Appearance matching condition
-        keep_based_on_similarity = False
-        if new_detection_features is not None and track_id in self.appearances:
-            best_similarity = 0
-            for feat in self.appearances[track_id]:
-                norm_product = np.linalg.norm(feat) * np.linalg.norm(new_detection_features) + 1e-6
-                sim = np.dot(feat, new_detection_features) / norm_product
-                best_similarity = max(best_similarity, sim)
-            
-            # High similarity can tolerate longer disappearance
-            if best_similarity > self.SIMILARITY_THRESHOLD:
-                # Additional grace period based on similarity
-                sim_factor = (best_similarity - self.SIMILARITY_THRESHOLD) / (1 - self.SIMILARITY_THRESHOLD)
-                similarity_bonus = int(self.SIMILARITY_BONUS_FACTOR * sim_factor)
-                keep_based_on_similarity = time_since_update <= (extended_threshold + similarity_bonus)
-        
-        # Combined conditions
-        return keep_based_on_time or keep_based_on_extended_time or keep_based_on_similarity
+
+    def clean_track_data(self, track_id: int) -> None:
+        """Release all bounded-memory buffers associated with a deleted track."""
+        for storage in (
+            self.history,
+            self.velocities,
+            self.appearances,
+            self.track_quality,
+            self.best_similarity,
+            self.memory_windows,
+        ):
+            storage.pop(track_id, None)
+
+
+# Backward-compatible alias
+SimpleStableKalmanFilter = AdaptiveMemoryKalmanFilter

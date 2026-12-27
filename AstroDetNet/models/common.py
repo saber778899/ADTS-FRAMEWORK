@@ -453,150 +453,173 @@ class Classify(nn.Module):
 
 
 import torch.nn.functional as F
-import torch.nn.init as init
+
+
+def initialize_directional_kernel(k, theta_deg):
+    """Generate a zero-mean directional Gaussian kernel for angle theta_deg (Eqs. (1)-(5)).
+
+    Args:
+        k (int): Spatial kernel size (k x k).
+        theta_deg (float): Target orientation angle in degrees in [0, 180).
+
+    Returns:
+        torch.Tensor: Zero-mean directional kernel of shape (k, k).
+    """
+    # Eq. (1): zero-centered discrete coordinate grid x_ij = i - (k-1)/2, y_ij = j - (k-1)/2
+    coords = torch.arange(k, dtype=torch.float32) - (k - 1) / 2.0
+    try:
+        grid_x, grid_y = torch.meshgrid(coords, coords, indexing='ij')
+    except TypeError:  # PyTorch < 1.10 compatibility
+        grid_x, grid_y = torch.meshgrid(coords, coords)
+
+    # Eq. (2): squared Euclidean distance to the line at angle theta through the origin
+    theta = math.radians(float(theta_deg))
+    dist = (grid_x * math.sin(theta) - grid_y * math.cos(theta)) ** 2
+
+    # Eq. (4): elongated directional Gaussian kernel with sigma = k / 4
+    sigma = max(k / 4.0, 1e-6)
+    kernel = torch.exp(-dist / (2.0 * sigma ** 2))
+
+    # Eq. (5): zero-mean centering
+    kernel = kernel - kernel.mean()
+    return kernel
+
+
+def initialize_0_degree_kernel(k):
+    """Generate a 0-degree directional kernel (D_0(i, j) = y_ij^2, Eq. (3))."""
+    return initialize_directional_kernel(k, 0.0)
+
+
+def initialize_45_degree_kernel(k):
+    """Generate a 45-degree directional kernel (D_45(i, j) = (x_ij - y_ij)^2 / 2, Eq. (3))."""
+    return initialize_directional_kernel(k, 45.0)
+
+
+def initialize_90_degree_kernel(k):
+    """Generate a 90-degree directional kernel (D_90(i, j) = x_ij^2, Eq. (3))."""
+    return initialize_directional_kernel(k, 90.0)
 
 
 class OriConv(nn.Module):
-    def __init__(self, c1, c2, k=1, s=1, p=None, g=1, act=True):
-        """
-        OriConv: A convolutional block with rotation-sensitive branches.
-        Args:
-            c1: Input channels.
-            c2: Output channels.
-            k: Kernel size.
-            s: Stride.
-            p: Padding.
-            g: Groups.
-            d: Dilation.
-            act: Activation function.
-        """
-        super().__init__()
-        assert c2 % 4 == 0, "Output channels (c2) must be divisible by 4."
+    """Orientation-Aware Multi-Branch Convolution (Section IV-A, Eqs. (1)-(6)).
 
+    Partitions C_out output channels into a general main branch (~50% of channels,
+    including any remainder) initialized with standard Kaiming uniform weights and
+    directional branches (~25% each for the default 45 deg / 90 deg configuration,
+    or evenly split across the remaining 50% for arbitrary angle lists via Eq. (2)).
+    All branch weights remain fully learnable via backpropagation.
+    """
+
+    def __init__(self, c1, c2, k=1, s=1, p=None, g=1, act=True, angles=(45.0, 90.0)):
+        super().__init__()
         self.k = k
         self.s = s
         self.padding = autopad(k, p)
+        self.angles = tuple(float(a) for a in angles)
 
-        # Main convolution branch
-        self.conv_main = nn.Conv2d(c1, c2 // 2, k, s, self.padding, groups=g, bias=False)
-        # 45° rotation-sensitive branch
-        self.conv_45 = nn.Conv2d(c1, c2 // 4, k, s, self.padding, groups=g, bias=False)
-        # 90° rotation-sensitive branch
-        self.conv_90 = nn.Conv2d(c1, c2 // 4, k, s, self.padding, groups=g, bias=False)
+        num_angles = len(self.angles)
+        if num_angles > 0 and c2 >= 2 * num_angles:
+            # Default 2 angles -> floor(c2 / 4) per directional branch; general M angles -> floor((c2 // 2) / M)
+            c_dir = (c2 // 2) // num_angles
+        else:
+            c_dir = 0
+        c_main = c2 - num_angles * c_dir
 
-        # Batch normalization for combined output
-        self.bn = nn.BatchNorm2d(c2)  # Total output channels: c2
-        self.act = nn.SiLU() if act is True else act if isinstance(act, nn.Module) else nn.Identity()
+        self._use_default_branches = (num_angles == 2 and self.angles == (45.0, 90.0) and c_dir > 0)
 
-        # Initialize weights
+        # General main branch (50% + remainder channels)
+        self.conv_main = nn.Conv2d(c1, c_main, k, s, self.padding, groups=g, bias=False)
+
+        if self._use_default_branches:
+            # Keep conv_45 / conv_90 attribute names for default 45 deg / 90 deg configuration
+            self.conv_45 = nn.Conv2d(c1, c_dir, k, s, self.padding, groups=g, bias=False)
+            self.conv_90 = nn.Conv2d(c1, c_dir, k, s, self.padding, groups=g, bias=False)
+            self.angle_convs = None
+        elif c_dir > 0:
+            self.angle_convs = nn.ModuleList([
+                nn.Conv2d(c1, c_dir, k, s, self.padding, groups=g, bias=False)
+                for _ in self.angles
+            ])
+        else:
+            self.angle_convs = None
+
+        self.bn = nn.BatchNorm2d(c2)
+        self.act = nn.SiLU() if act is True else (act if isinstance(act, nn.Module) else nn.Identity())
+
         self.initialize_weights()
 
+    def _init_branch_weights(self, conv, theta_deg):
+        """Initialize a directional Conv2d branch with Eq. (6): W_theta = K_theta^norm + eps."""
+        base_kernel = initialize_directional_kernel(self.k, theta_deg).to(
+            device=conv.weight.device, dtype=conv.weight.dtype
+        )
+        # Expand (k, k) -> (c_out, c_in / groups, k, k) and add N(0, 0.1^2) perturbation
+        noise = 0.1 * torch.randn_like(conv.weight)
+        conv.weight.copy_(base_kernel.view(1, 1, self.k, self.k) + noise)
+
     def initialize_weights(self):
-        """初始化权重"""
+        """Initialize general branch (Kaiming uniform) and directional branches (Eqs. (1)-(6))."""
         with torch.no_grad():
-            # 主分支使用 Kaiming 初始化
-            nn.init.kaiming_normal_(self.conv_main.weight)
-            
-            # 生成基础方向核
-            k45 = initialize_45_degree_kernel(self.k)
-            k90 = initialize_90_degree_kernel(self.k)
-            
-            # 45度分支初始化
-            for i in range(self.conv_45.weight.size(0)):  # 输出通道
-                for j in range(self.conv_45.weight.size(1)):  # 输入通道
-                    kernel = k45.clone()
-                    # 添加随机扰动
-                    kernel = kernel + 0.1 * torch.randn_like(kernel)
-                    self.conv_45.weight[i,j] = kernel
-                    
-            # 90度分支初始化
-            for i in range(self.conv_90.weight.size(0)):
-                for j in range(self.conv_90.weight.size(1)):
-                    kernel = k90.clone()
-                    # 添加随机扰动
-                    kernel = kernel + 0.1 * torch.randn_like(kernel)
-                    self.conv_90.weight[i,j] = kernel
+            nn.init.kaiming_uniform_(self.conv_main.weight, a=math.sqrt(5))
+            if self._use_default_branches:
+                self._init_branch_weights(self.conv_45, 45.0)
+                self._init_branch_weights(self.conv_90, 90.0)
+            elif self.angle_convs is not None:
+                for conv, theta_deg in zip(self.angle_convs, self.angles):
+                    self._init_branch_weights(conv, theta_deg)
 
     def forward(self, x):
-        # Perform convolutions on each branch
-        out_main = self.conv_main(x)
-        out_45 = self.conv_45(x)
-        out_90 = self.conv_90(x)
+        outs = [self.conv_main(x)]
+        if self._use_default_branches:
+            outs.append(self.conv_45(x))
+            outs.append(self.conv_90(x))
+        elif self.angle_convs is not None:
+            for conv in self.angle_convs:
+                outs.append(conv(x))
 
-        # Align the spatial dimensions of the branches
-        min_height = min(out_main.size(-2), out_45.size(-2), out_90.size(-2))
-        min_width = min(out_main.size(-1), out_45.size(-1), out_90.size(-1))
-
-        out_main = F.interpolate(out_main, size=(min_height, min_width), mode='nearest', align_corners=None)
-        out_45 = F.interpolate(out_45, size=(min_height, min_width), mode='nearest', align_corners=None)
-        out_90 = F.interpolate(out_90, size=(min_height, min_width), mode='nearest', align_corners=None)
-
-        # Concatenate along channel dimension
-        out = torch.cat([out_main, out_45, out_90], dim=1)
-
-        # Apply batch normalization and activation
+        # All branches share identical (k, s, padding), so spatial shapes match without resampling
+        out = torch.cat(outs, dim=1)
         return self.act(self.bn(out))
 
-def initialize_45_degree_kernel(k):
-    """
-    生成45度方向敏感的卷积核
-    """
-    # 生成网格坐标
-    grid_x = torch.arange(k).float() - k//2  # [0,1,2] -> [-1,0,1]
-    grid_y = torch.arange(k).float() - k//2
-    grid_x, grid_y = torch.meshgrid(grid_x, grid_y)
-    
-    # 计算到45度线的距离
-    sigma = k/4.0
-    dist = ((grid_x - grid_y)**2)/(2*sigma**2)
-    kernel = torch.exp(-dist)
-    
-    # 零均值化
-    kernel = kernel - kernel.mean()
-    
-    return kernel
-
-def initialize_90_degree_kernel(k):
-    """
-    生成90度方向敏感的卷积核
-    """
-    # 生成网格坐标
-    grid_x = torch.arange(k).float() - k//2
-    grid_y = torch.arange(k).float() - k//2
-    grid_x, grid_y = torch.meshgrid(grid_x, grid_y)
-    
-    # 计算到垂直线的距离
-    sigma = k/4.0
-    dist = (grid_x**2)/(2*sigma**2)
-    kernel = torch.exp(-dist)
-    
-    # 零均值化
-    kernel = kernel - kernel.mean()
-    
-    return kernel
 
 class OriConcat(nn.Module):
+    """Parameter-Free Bilinear Spatial Dimension Auto-Alignment (Section IV-B, Eqs. (7)-(12)).
+
+    Reduces to an exact no-op (standard channel concatenation) whenever all input feature maps
+    already share identical spatial dimensions (e.g., stride-64 multiples such as 1280x1280).
+    Under non-divisible resolutions (e.g., native 1280x720), oversized feature maps are aligned
+    to (H_min, W_min) via coordinate-mapped bilinear interpolation before concatenation.
+    """
+
     def __init__(self, dimension=1, verbose=False):
-        super(OriConcat, self).__init__()
+        super().__init__()
         self.dimension = dimension
         self.verbose = verbose
 
     def forward(self, inputs):
-        # 确保所有张量的高度和宽度调整到最小值
-        min_height = min([t.size(-2) for t in inputs])
-        min_width = min([t.size(-1) for t in inputs])
+        # Eqs. (7)-(8): determine common target spatial dimensions (H_min, W_min)
+        min_height = min(t.size(-2) for t in inputs)
+        min_width = min(t.size(-1) for t in inputs)
 
-        # 对输入张量进行插值调整
         resized_inputs = []
         for i, t in enumerate(inputs):
-            if self.verbose and (t.size(-2) != min_height or t.size(-1) != min_width):
-                print(f"Resizing tensor {i} from {t.shape} to ({min_height}, {min_width})")
-            resized_inputs.append(
-                F.interpolate(t, size=(min_height, min_width), mode='nearest', align_corners=None)
-            )
+            h, w = t.size(-2), t.size(-1)
+            if h == min_height and w == min_width:
+                # Exact no-op when already spatially aligned
+                resized_inputs.append(t)
+            else:
+                if self.verbose:
+                    print(f"Resizing tensor {i} from {tuple(t.shape)} to ({min_height}, {min_width})")
+                # Eqs. (9)-(11): coordinate-mapped bilinear interpolation
+                use_align_corners = (min_height > 1) and (min_width > 1)
+                resized_inputs.append(
+                    F.interpolate(
+                        t,
+                        size=(min_height, min_width),
+                        mode='bilinear',
+                        align_corners=use_align_corners,
+                    )
+                )
 
-        # 拼接
+        # Eq. (12): channel-wise concatenation
         return torch.cat(resized_inputs, dim=self.dimension)
-    
-
-    

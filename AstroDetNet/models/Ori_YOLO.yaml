@@ -1,9 +1,9 @@
-   # YOLOv5 🚀 by Ultralytics, GPL-3.0 license
+# AstroDetNet (Ori-YOLO) base configuration — see also AstroDetNet-S.yaml and AstroDetNet-L.yaml
 
 # Parameters
-nc: 80  # number of classes
-depth_multiple: 0.67  # model depth multiple
-width_multiple: 0.75  # layer channel multiple
+nc: 7  # number of classes (person, head, face, r-hand, l-hand, r-foot, l-foot)
+depth_multiple: 0.33  # model depth multiple (AstroDetNet-S default; use 1.0 in AstroDetNet-L.yaml)
+width_multiple: 0.50  # layer channel multiple (AstroDetNet-S default; use 1.0 in AstroDetNet-L.yaml)
 anchors:
   - [19,27,  44,40,  38,94]  # P3/8
   - [96,68,  86,152,  180,137]  # P4/16

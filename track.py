@@ -16,7 +16,7 @@ import platform
 import shutil
 import time
 import sys
-sys.path.insert(0, '/home/liuhaoan/ADTS/AstroDetNet')
+sys.path.insert(0, str(FILE.parent / 'AstroDetNet'))
 from AstroDetNet.utils.torch_utils import select_device, time_sync
 from AstroDetNet.utils.general import check_img_size, scale_coords, non_max_suppression, check_imshow
 from AstroDetNet.utils.datasets import LoadImages, LoadStreams
@@ -99,15 +99,15 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
 
     # video options
-    parser.add_argument('-p', '--video-path', default='/home/liuhaoan/ADTS/AstroDetNet/test_imgs/test_video_23.mp4', help='path to video file')
+    parser.add_argument('-p', '--video-path', default='AstroDetNet/test_img/test_2.mp4', help='path to video file')
 
-    parser.add_argument('--data', type=str, default='/home/liuhaoan/ADTS/AstroDetNet/data/JointBP_HumanParts.yaml')
-    parser.add_argument('--imgsz', type=int, default=1024)  # 128*8
+    parser.add_argument('--data', type=str, default='AstroDetNet/data/JointBP_HumanParts.yaml')
+    parser.add_argument('--imgsz', type=int, default=1280)  # Table IV: 1280x1280
     parser.add_argument('--save-size', type=int, default=960)
-    parser.add_argument('--weights', default='/home/liuhaoan/ADTS/AstroDetNet/runs/train/exp9/best_mMR_0328.pt')
-    parser.add_argument('--device', default='3', help='cuda device, i.e. 0 or cpu')
-    parser.add_argument('--conf-thres', type=float, default=0.3, help='confidence threshold')
-    parser.add_argument('--iou-thres', type=float, default=0.7, help='NMS IoU threshold')
+    parser.add_argument('--weights', default='AstroDetNet/runs/train/exp/weights/best.pt')
+    parser.add_argument('--device', default='0', help='cuda device, i.e. 0 or cpu')
+    parser.add_argument('--conf-thres', type=float, default=0.25, help='confidence threshold (Table IV: 0.25)')
+    parser.add_argument('--iou-thres', type=float, default=0.45, help='NMS IoU threshold (Table IV: 0.45)')
     parser.add_argument('--match-iou', type=float, default=0.7, help='Matching IoU threshold')
     parser.add_argument('--scales', type=float, nargs='+', default=[1])
     
@@ -122,18 +122,18 @@ if __name__ == '__main__':
     parser.add_argument('--gif', action='store_true', help='create gif')
     parser.add_argument('--gif-size', type=int, nargs='+', default=[480, 270])
 
-    # AstroSORT related parametersL
+    # AstroTracNet / AstroSort parameters
     parser.add_argument('--save-vid', action='store_true', help='save video tracking results')
-    parser.add_argument('--astro-sort-weights', type=str, default='/home/liuhaoan/ADTS/AstroTracNet/astro_sort/astro/checkpoint/exp12_best/checkpoint/ckpt.t7', help='AstroSORT model weights')
-    parser.add_argument('--config-astrosort', type=str, default='/home/liuhaoan/ADTS/AstroTracNet/configs/astro_sort.yaml', help='AstroSORT config file')
+    parser.add_argument('--astro-sort-weights', type=str, default='AstroTracNet/astro_sort/astro/checkpoint/ckpt.t7', help='Astronaut-Part Transformer ReID weights')
+    parser.add_argument('--config-astrosort', type=str, default='AstroTracNet/configs/astro_sort.yaml', help='AstroTracNet config file')
     parser.add_argument('--save-txt', action='store_true', help='save MOT compliant results to *.txt')
     parser.add_argument('--output', type=str, default='inference/output', help='output folder for tracking results')
     
-    # SimpleStableKalmanFilter parameters (updated to match new implementation)
-    parser.add_argument('--max-history-length', type=int, default=60, help='Maximum length of track history')
-    parser.add_argument('--velocity-weight', type=float, default=0.6, help='Weight for velocity consistency in motion prediction')
-    parser.add_argument('--appearance-weight', type=float, default=0.7, help='Weight for appearance features in matching')
-    parser.add_argument('--update-threshold', type=int, default=30, help='Frames to maintain ID during occlusion')
+    # Optional CLI overrides for AdaptiveMemoryKalmanFilter (None -> use astro_sort.yaml / Table IV defaults)
+    parser.add_argument('--max-history-length', type=int, default=60, help='Maximum length of track state buffer')
+    parser.add_argument('--velocity-weight', type=float, default=None, help='Override velocity smoothing weight alpha (default 0.7)')
+    parser.add_argument('--appearance-weight', type=float, default=None, help='Override baseline appearance weight beta_0 (default 0.6)')
+    parser.add_argument('--update-threshold', type=int, default=None, help='Override baseline track lifetime T_base (default 30)')
 
     args = parser.parse_args()
 
@@ -152,22 +152,51 @@ if __name__ == '__main__':
     if not os.path.exists(args.output):
         os.makedirs(args.output)
 
-    # Initialize AstroSORT with updated parameters
+    # Initialize AstroTracNet (AstroSort) with paper-aligned Table IV parameters
     cfg = get_config()
     cfg.merge_from_file(args.config_astrosort)
-    astrosort = AstroSort(args.astro_sort_weights,
-                        max_dist=cfg.ASTROSORT.MAX_DIST, 
-                        min_confidence=cfg.ASTROSORT.MIN_CONFIDENCE,
-                        nms_max_overlap=cfg.ASTROSORT.NMS_MAX_OVERLAP, 
-                        max_iou_distance=cfg.ASTROSORT.MAX_IOU_DISTANCE,
-                        max_age=cfg.ASTROSORT.MAX_AGE, 
-                        n_init=cfg.ASTROSORT.N_INIT, 
-                        nn_budget=cfg.ASTROSORT.NN_BUDGET,
-                        use_cuda=True, 
-                        max_history_length=args.max_history_length,
-                        velocity_weight=args.velocity_weight,
-                        appearance_weight=args.appearance_weight,
-                        time_since_update_threshold=args.update_threshold)
+    acfg = cfg.ASTROSORT
+    astrosort = AstroSort(
+        args.astro_sort_weights,
+        max_dist=acfg.MAX_DIST,
+        min_confidence=acfg.MIN_CONFIDENCE,
+        nms_max_overlap=acfg.NMS_MAX_OVERLAP,
+        max_iou_distance=acfg.MAX_IOU_DISTANCE,
+        max_age=acfg.MAX_AGE,
+        n_init=acfg.N_INIT,
+        nn_budget=acfg.NN_BUDGET,
+        use_cuda=(device.type != 'cpu'),
+        alpha=acfg.get('ALPHA', 0.7),
+        rho_v=acfg.get('RHO_V', 0.5),
+        l_min=acfg.get('L_MIN', 3),
+        l_max=acfg.get('L_MAX', 10),
+        q_init=acfg.get('Q_INIT', 0.50),
+        delta_q_pos=acfg.get('DELTA_Q_POS', 0.10),
+        gamma=acfg.get('GAMMA', 0.90),
+        eta=acfg.get('ETA', 0.15),
+        beta_0=acfg.get('BETA_0', 0.6),
+        lambda_q=acfg.get('LAMBDA_Q', 0.3),
+        lambda_tau=acfg.get('LAMBDA_TAU', 0.05),
+        hard_gate_multiplier=acfg.get('HARD_GATE_MULTIPLIER', 2.5),
+        m_max=acfg.get('M_MAX', 10),
+        rho_a=acfg.get('RHO_A', 0.3),
+        t_base=acfg.get('T_BASE', 30),
+        t_q=acfg.get('T_Q', 30.0),
+        t_s=acfg.get('T_S', 20.0),
+        s_thresh=acfg.get('S_THRESH', 0.6),
+        theta_stab=acfg.get('THETA_STAB', 0.70),
+        theta_norm=acfg.get('THETA_NORM', 0.60),
+        theta_unst=acfg.get('THETA_UNST', 0.40),
+        h_stab=acfg.get('H_STAB', 5),
+        q_stab=acfg.get('Q_STAB', 0.7),
+        tau_stab=acfg.get('TAU_STAB', 3),
+        q_norm=acfg.get('Q_NORM', 0.4),
+        delta_init=acfg.get('DELTA_INIT', 0.5),
+        max_history_length=args.max_history_length,
+        velocity_weight=args.velocity_weight,
+        appearance_weight=args.appearance_weight,
+        time_since_update_threshold=args.update_threshold,
+    )
 
     if device.type != 'cpu':
         model(torch.zeros(1, 3, imgsz, imgsz).to(device).type_as(next(model.parameters())))  # run once
@@ -186,7 +215,7 @@ if __name__ == '__main__':
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     gif_frames = []
-    out_path = '{}_{}'.format(osp.splitext(args.video_path)[0])
+    out_path = '{}_tracked'.format(osp.splitext(args.video_path)[0])
     print("fps:", fps, "\t total frames:", n, "\t out_path:", out_path)
 
     # Prepare text file for MOT tracking results

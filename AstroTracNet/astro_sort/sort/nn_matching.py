@@ -150,7 +150,7 @@ class NearestNeighborDistanceMetric(object):
             self.samples.setdefault(target, []).append(feature)
             if self.budget is not None:
                 self.samples[target] = self.samples[target][-self.budget:]
-        self.samples = {k: self.samples[k] for k in active_targets}
+        self.samples = {k: self.samples[k] for k in active_targets if k in self.samples}
 
     def distance(self, features, targets):
         """Compute distance between features and targets.

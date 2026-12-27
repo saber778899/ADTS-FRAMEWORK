@@ -1,10 +1,40 @@
-DEEPSORT:
+# AstroTracNet tracking configuration aligned with IEEE TAES paper Section V, Algorithm 1, and Table IV
+ASTROSORT:
   REID_CKPT: "AstroTracNet/astro_sort/astro/checkpoint/ckpt.t7"
-  MAX_DIST: 0.2
-  MIN_CONFIDENCE: 0.3135
-  NMS_MAX_OVERLAP: 0.7
-  MAX_IOU_DISTANCE: 0.7
-  MAX_AGE: 600
-  N_INIT: 3
-  NN_BUDGET: 100
-  
+  MIN_CONFIDENCE: 0.25          # Table IV: AstroDetNet inference confidence threshold
+  NMS_MAX_OVERLAP: 0.45         # Table IV: AstroDetNet NMS IoU threshold
+  MAX_DIST: 0.60                # Standard normal-tier cost gate (theta_norm)
+  MAX_IOU_DISTANCE: 0.70        # Fallback IoU gate (legacy DeepSORT mode)
+  MAX_AGE: 30                   # Baseline max age T_base (frames)
+  N_INIT: 3                     # Consecutive hits to confirm tentative track
+  NN_BUDGET: 10                 # Circular appearance gallery capacity M_max
+
+  # Adaptive Memory Window Kalman Filter (Section V-B, Eqs. (21)-(28), Table IV)
+  ALPHA: 0.7                    # Velocity smoothing weight alpha (Eq. (23))
+  RHO_V: 0.5                    # Velocity exponential decay rate rho_v (Eq. (23))
+  L_MIN: 3                      # Minimum adaptive memory window length L_min (Eq. (22))
+  L_MAX: 10                     # Maximum adaptive memory window length L_max (Eq. (22))
+  Q_INIT: 0.50                  # Initial trajectory quality Q_i^0 (Eq. (21))
+  DELTA_Q_POS: 0.10             # Matched quality reward Delta Q^+ (Eq. (21))
+  GAMMA: 0.90                   # Unmatched quality decay factor gamma (Eq. (21))
+  ETA: 0.15                     # Occlusion window contraction coefficient eta (Eq. (22))
+  BETA_0: 0.6                   # Nominal baseline appearance weight beta_0 (Eq. (27))
+  LAMBDA_Q: 0.3                 # Quality kinematic-trust slope lambda_Q (Eq. (27))
+  LAMBDA_TAU: 0.05              # Occlusion time-decay slope lambda_tau (Eq. (27))
+  HARD_GATE_MULTIPLIER: 2.5     # Hard kinematic gate: d_M^2 > 2.5 * chi2_{4,0.95}
+  M_MAX: 10                     # Circular appearance gallery capacity M_max (Eq. (25))
+  RHO_A: 0.3                    # Appearance temporal decay rate rho_a (Eq. (25))
+  T_BASE: 30                    # Baseline adaptive track lifetime T_base (Eq. (28))
+  T_Q: 30.0                     # Quality lifetime reward coefficient T_Q (Eq. (28))
+  T_S: 20.0                     # Similarity lifetime reward coefficient T_S (Eq. (28))
+  S_THRESH: 0.6                 # Minimum similarity threshold S_thresh (Eq. (28))
+
+  # Three-Tier Stability-Based Hierarchical Matching (Section V-C, Algorithm 1, Table IV)
+  THETA_STAB: 0.70              # Tier 1 (Stable) cost gate theta_stab
+  THETA_NORM: 0.60              # Tier 2 (Normal) cost gate theta_norm
+  THETA_UNST: 0.40              # Tier 3 (Unstable/Tentative) cost gate theta_unst
+  H_STAB: 5                     # Stable tier minimum hit count h_stab
+  Q_STAB: 0.7                   # Stable tier minimum quality Q_stab
+  TAU_STAB: 3                   # Stable tier maximum miss count tau_stab
+  Q_NORM: 0.4                   # Normal tier minimum quality Q_norm
+  DELTA_INIT: 0.5               # Unmatched detection confidence gate delta_init for new tracks
