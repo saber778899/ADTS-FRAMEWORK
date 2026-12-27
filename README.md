@@ -10,15 +10,6 @@ https://github.com/user-attachments/assets/122d6f0a-ac9e-40cf-b90e-9271d4ee0e70
 
 ![image](https://github.com/saber778899/ADTS-FRAMEWORK/blob/main/illustration.png)
 
-### Key Components (Aligned with the Revised Manuscript)
-- **AstroDetNet (`AstroDetNet/`)**: Single-stage joint body-part detector built on YOLOv5-P6 (`AstroDetNet-S.yaml` / `AstroDetNet-L.yaml`) with BPJDet center-offset decoding:
-  - **OriConv** (`AstroDetNet/models/common.py`): Orientation-aware multi-branch convolution partitioning output channels into a general main branch (50% + remainder) and directional branches initialized via general angle-distance Gaussian templates $D_\theta(i, j) = (x_{ij}\sin\theta - y_{ij}\cos\theta)^2$ (default $45^\circ$ and $90^\circ$; arbitrary angle lists supported).
-  - **OriConcat** (`AstroDetNet/models/common.py`): Parameter-free bilinear spatial dimension auto-alignment (exact no-op on stride-64-aligned inputs such as $1280\times 1280$, seamless alignment on non-divisible resolutions such as native $1280\times 720$).
-- **AstroTracNet (`AstroTracNet/`)**: Online multi-astronaut tracker implementing Algorithm 1:
-  - **Astronaut-Part Transformer** (`AstroTracNet/astro_sort/astro/model.py`): Lightweight CNN stem + Part Locator Network ($K=3$ posture-adaptive spatial attention maps) + parallel 2-layer, 4-head ($d=128$) global and part Transformer encoders + learned linear fusion $\mathbf{W}_f$ with $\ell_2$ normalization.
-  - **Adaptive Memory Window Kalman Filter** (`AstroTracNet/astro_sort/sort/kalman_filter.py`): Dynamic trajectory quality $Q_i^t$, adaptive memory window $L_i^t \in [3, 10]$, exponentially weighted velocity smoothing ($\alpha=0.7, \rho_v=0.5$), temporally decayed cosine appearance similarity ($M_{\max}=10, \rho_a=0.3$), chi-square-normalized quality- and time-adaptive cost fusion ($\beta_0=0.6, \lambda_Q=0.3, \lambda_\tau=0.05$), and adaptive track lifetime $T_i$.
-  - **Stability-Based Hierarchical Matching** (`AstroTracNet/astro_sort/sort/linear_assignment.py`, `tracker.py`): Three-tier matching across Stable ($\theta_{\mathrm{stab}}=0.70$), Normal ($\theta_{\mathrm{norm}}=0.60$), and Unstable/Tentative ($\theta_{\mathrm{unst}}=0.40$) tracks with confidence-gated track initialization ($\delta_{\mathrm{init}}=0.5$).
-
 ## Installation
 
 ```bash
@@ -53,7 +44,7 @@ Prepare YOLOv5-style labels for body parts:
 python AstroDetNet/utils/labels.py --data AstroDetNet/data/JointBP_HumanParts.yaml
 ```
 
-Train **AstroDetNet-S** (or **AstroDetNet-L** by switching `--cfg` to `models/AstroDetNet-L.yaml`) using Table IV hyperparameters (`1280x1280`, batch size 16, 100 epochs):
+Train **AstroDetNet-S** (or **AstroDetNet-L** by switching `--cfg` to `models/AstroDetNet-L.yaml`) using the default training configuration (`1280x1280`, batch size 16, 100 epochs):
 
 ```bash
 cd AstroDetNet
@@ -70,14 +61,14 @@ python AstroDetNet/demos/image.py
 
 ## AstroTracNet Training and Testing
 
-Train the **Astronaut-Part Transformer** ReID encoder on [Market-1501](https://drive.google.com/file/d/0B8-rUzbwVRk0c054eEozWG9COHM/view?resourcekey=0-8nyl7K9_x37HlQm34MmrYQ) (Table IV: 40 epochs, AdamW, `lr=2e-4`, batch size 64, `K=3`):
+Train the **Astronaut-Part Transformer** ReID encoder on [Market-1501](https://drive.google.com/file/d/0B8-rUzbwVRk0c054eEozWG9COHM/view?resourcekey=0-8nyl7K9_x37HlQm34MmrYQ) (40 epochs, AdamW, `lr=2e-4`, batch size 64, `K=3`):
 
 ```bash
 cd AstroTracNet/astro_sort/astro
 python train.py --data-dir /path/to/Market-1501 --epochs 40 --lr 0.0002 --num-parts 3
 ```
 
-Run online multi-astronaut tracking (`AstroTracNet/configs/astro_sort.yaml` contains all Table IV filter and hierarchical matching hyperparameters):
+Run online multi-astronaut tracking (`AstroTracNet/configs/astro_sort.yaml` contains the default filter and hierarchical matching hyperparameters):
 
 ```bash
 python track.py --video-path /path/to/video.mp4 \
