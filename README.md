@@ -24,8 +24,8 @@ pip3 install torch==1.10.0+cu111 torchvision==0.11.1+cu111 torchaudio==0.10.0+cu
 
 ## Datasets
 
-- Download the **AstroVisData** dataset and annotations: [AstroVisData](https://drive.google.com/drive/folders/1J6jC7lk71T37W7JEW5QDFIps2e8kAnaL?usp=drive_link), comprising:
-  - **AstroBodyParts**: 9,536 images (9,032 horizontally flipped training images + 504 unaugmented validation images; 63,645 instances across 7 categories).
+- Download the **AstroVisData** dataset and annotations: [AstroVisData](https://drive.google.com/drive/folders/1YBMUY0_h-SlYcW-00l2eHwz8g_FhRa0k?usp=drive_link), comprising:
+  - **AstroBodyParts**: 9,536 images (9,032 180°-rotated-augmented training images + 504 unaugmented validation images; 63,645 instances across 7 categories).
   - **AstroMultiObj**: 8 multi-astronaut space-station tracking video sequences (10,800 frames, 38 trajectories).
 
 ## AstroDetNet Training and Testing
